@@ -66,7 +66,7 @@ fn upsert_route(routes: &mut Vec<RouteInfo>, route: RouteInfo) {
 async fn open(json: web::Json<OpenObj>, task_map: web::Data<TaskMap>) -> impl Responder {
   let open_obj = json.into_inner();
   info!("OpenObj: {:?}", open_obj);
-  if !QUICMAP.read().await.contains_key(&open_obj.uid) {
+  if !QUICMAP.read().await.get(&open_obj.uid).is_some_and(|conn| conn.close_reason().is_none()) {
     return HttpResponse::InternalServerError().body("No QUIC connection exists for the specified UID.");
   }
   let port = open_obj.port;
@@ -180,6 +180,7 @@ pub async fn create_app(addr: &str, port: u16) {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use actix_web::{http::StatusCode, test as actix_test};
 
   fn route(host: Option<&str>, uid: &str) -> RouteInfo {
     RouteInfo {
@@ -208,5 +209,48 @@ mod tests {
     assert_eq!(routes.len(), 3);
     assert_eq!(select_route(&routes, Some("example.com")).unwrap().uid, "new");
     assert_eq!(select_route(&routes, None).unwrap().uid, "default");
+  }
+
+  #[actix_web::test]
+  async fn open_rejects_closed_quic_connections() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = cert.cert.der().clone();
+    let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let server_config = quinn::ServerConfig::with_single_cert(vec![cert_der.clone()], key.into()).unwrap();
+    let server = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut roots = quinn::rustls::RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client.set_default_client_config(quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap());
+    let connecting = client.connect(server.local_addr().unwrap(), "localhost").unwrap();
+    let incoming = server.accept().await.unwrap();
+    let (client_connection, server_connection) = tokio::join!(connecting, async { incoming.await });
+    let client_connection = client_connection.unwrap();
+    let server_connection = server_connection.unwrap();
+
+    let uid = "closed-quic-test";
+    QUICMAP.write().await.insert(uid.to_string(), server_connection.clone());
+    let tasks: TaskMap = Arc::new(RwLock::new(HashMap::new()));
+    let app = actix_test::init_service(App::new().app_data(web::Data::new(tasks.clone())).service(open)).await;
+    let request = OpenObj {
+      uid: uid.to_string(),
+      port: 0,
+      connect_address: "localhost".to_string(),
+      connect_port: 22,
+      virtual_host: None,
+    };
+    let response = actix_test::call_service(&app, actix_test::TestRequest::post().uri("/open").set_json(&request).to_request()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    client_connection.close(0u32.into(), b"test");
+    tokio::time::timeout(std::time::Duration::from_secs(5), server_connection.closed()).await.unwrap();
+    let response = actix_test::call_service(&app, actix_test::TestRequest::post().uri("/open").set_json(&request).to_request()).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(actix_test::read_body(response).await, "No QUIC connection exists for the specified UID.");
+
+    QUICMAP.write().await.remove(uid);
+    for (_, task) in tasks.write().await.drain() {
+      task.handle.abort();
+    }
   }
 }

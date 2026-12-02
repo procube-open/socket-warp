@@ -60,7 +60,8 @@ sw-connector が sw-listener に QUIC で接続すると、sw-listener は sw-co
 
 同一の UID を持つクライアントで複数の QUIC 接続はできないことに注意して下さい。2 点の sw-connector から同じクライアント証明書を使った場合などは、後から接続した方はエラーとなり接続することができません。
 
-また、sw-listener の keep-alive 周期は 50 秒となっています。なので、sw-listener が sw-connector の切断に気づくまでに最大で 1 分ほどかかります。
+sw-listener は QUIC 接続の切断を検出すると、その UID に対する新しい `/open` を拒否します。
+検出までの時間は keep-alive とアイドルタイムアウトに依存します。
 
 ### ポート開設
 
@@ -256,8 +257,17 @@ sw-listener は各種パラメータを環境変数で設定することがで�
 | SWL_ADDRS     | 0.0.0.0                               | sw-listener のアドレス         |
 | SWL_PORT      | 11443                                 | sw-listener のポート           |
 | SWL_SCEP_URL  | http://127.0.0.1:3000/api/cert/verify | 検証しに行く SCEP サーバの URL |
+| SWL_KEEP_ALIVE_INTERVAL_SECS | 50 | QUIC keep-alive の送信間隔（秒） |
+| SWL_MAX_IDLE_TIMEOUT_SECS | 60 | QUIC アイドルタイムアウト（秒） |
 | APIS_ADDRS    | 0.0.0.0                               | API サーバのアドレス           |
 | APIS_PORT     | 8080                                  | API サーバのポート             |
+
+QUIC の切断を早く検出したい場合は、例えば `SWL_KEEP_ALIVE_INTERVAL_SECS=5`、
+`SWL_MAX_IDLE_TIMEOUT_SECS=15` を指定します。両方とも正の整数で、keep-alive 間隔は
+アイドルタイムアウトより短くする必要があります。QUIC の実際のタイムアウトは
+listener と connector の短い方が使われ、既存の connector も利用できます。短い値は一時的な通信断による誤切断や
+通信量の増加につながるため、環境に合わせて設定し、接続確立から検出までを確認してください。
+設定は新しい QUIC 接続に適用されます。
 
 ## API
 
@@ -266,6 +276,10 @@ sw-listener が受け付ける API の一覧を以下に記述します。
 ### ポート開設(POST `/open`)
 
 `/open`では、sw-lisnter に対して TCP 接続のポート開設を要求することができます。
+指定した UID の QUIC 接続が存在しない、または切断済みの場合は HTTP 500 と
+`No QUIC connection exists for the specified UID.` を返し、ポートや経路を変更しません。
+以前は一度接続した後に切断された UID でも `/open` が成功していたため、その挙動に
+依存して停止中の connector の経路を事前に作成するクライアントは対応が必要です。
 
 #### リクエスト
 

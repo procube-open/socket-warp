@@ -26,6 +26,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
   let apis_addrs = get_env("APIS_ADDRS", "0.0.0.0");
   let apis_port: u16 = get_env("APIS_PORT", "8081").parse()?;
+  let (keep_alive_interval, max_idle_timeout) = parse_transport_timeouts(
+    &get_env("SWL_KEEP_ALIVE_INTERVAL_SECS", &KEEP_ALIVE_INTERVAL_SECS.to_string()),
+    &get_env("SWL_MAX_IDLE_TIMEOUT_SECS", &MAX_IDLE_TIMEOUT_SECS.to_string()),
+  )?;
 
   let swl_log_level = get_env("SWL_LOG_LEVEL", "info").to_string();
   env::set_var("RUST_LOG", &swl_log_level);
@@ -47,8 +51,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
   let server_auth_roots = load_ca_certificate(&swl_ca_path)?;
   debug!("Loaded CA certificate");
 
-  let server_config = create_server_config(certs, key, server_auth_roots)?;
+  let server_config = create_server_config(certs, key, server_auth_roots, keep_alive_interval, max_idle_timeout)?;
   debug!("Created server config");
+  info!(
+    "QUIC keep-alive interval: {}s, maximum idle timeout: {}s",
+    keep_alive_interval.as_secs(),
+    max_idle_timeout.as_secs()
+  );
 
   let server_addrs = (swl_addrs.clone(), swl_port).to_socket_addrs()?.next().ok_or_else(|| {
     io::Error::new(
@@ -104,10 +113,30 @@ fn load_ca_certificate(ca_path: &str) -> Result<quinn::rustls::RootCertStore, Bo
   Ok(server_auth_roots)
 }
 
+fn parse_transport_timeouts(keep_alive: &str, idle: &str) -> Result<(Duration, Duration), io::Error> {
+  let parse_secs = |value: &str, name: &str| {
+    value
+      .parse::<u64>()
+      .ok()
+      .filter(|seconds| *seconds > 0)
+      .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{} must be a positive number of seconds", name)))
+  };
+  let keep_alive = Duration::from_secs(parse_secs(keep_alive, "SWL_KEEP_ALIVE_INTERVAL_SECS")?);
+  let idle = Duration::from_secs(parse_secs(idle, "SWL_MAX_IDLE_TIMEOUT_SECS")?);
+  if keep_alive >= idle {
+    return Err(io::Error::new(io::ErrorKind::InvalidInput, "SWL_KEEP_ALIVE_INTERVAL_SECS must be less than SWL_MAX_IDLE_TIMEOUT_SECS"));
+  }
+  quinn::IdleTimeout::try_from(idle)
+    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SWL_MAX_IDLE_TIMEOUT_SECS is too large"))?;
+  Ok((keep_alive, idle))
+}
+
 fn create_server_config(
   certs: Vec<CertificateDer<'static>>,
   key: PrivateKeyDer<'static>,
   roots: quinn::rustls::RootCertStore,
+  keep_alive_interval: Duration,
+  max_idle_timeout: Duration,
 ) -> Result<quinn::ServerConfig, Box<dyn Error>> {
   let cert_verifier = quinn::rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build().unwrap();
   let mut server_crypto =
@@ -118,7 +147,31 @@ fn create_server_config(
   Arc::get_mut(&mut server_config.transport)
     .unwrap()
     .max_concurrent_uni_streams(MAX_CONCURRENT_UNI_STREAMS.into())
-    .keep_alive_interval(Some(Duration::from_secs(KEEP_ALIVE_INTERVAL_SECS)))
-    .max_idle_timeout(Some(Duration::from_secs(MAX_IDLE_TIMEOUT_SECS).try_into()?));
+    .keep_alive_interval(Some(keep_alive_interval))
+    .max_idle_timeout(Some(max_idle_timeout.try_into()?));
   Ok(server_config)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parses_default_and_custom_transport_timeouts() {
+    assert_eq!(
+      parse_transport_timeouts("50", "60").unwrap(),
+      (Duration::from_secs(50), Duration::from_secs(60))
+    );
+    assert_eq!(
+      parse_transport_timeouts("5", "15").unwrap(),
+      (Duration::from_secs(5), Duration::from_secs(15))
+    );
+  }
+
+  #[test]
+  fn rejects_invalid_transport_timeouts() {
+    for (keep_alive, idle) in [("0", "15"), ("5", "0"), ("invalid", "15"), ("5", "invalid"), ("15", "15"), ("16", "15"), ("5", "18446744073709551615")] {
+      assert!(parse_transport_timeouts(keep_alive, idle).is_err(), "{keep_alive}, {idle}");
+    }
+  }
 }
